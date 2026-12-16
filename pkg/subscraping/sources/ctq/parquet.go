@@ -2,23 +2,17 @@ package ctq
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math/bits"
 	"strings"
 	"sync"
 
-	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 )
 
-// Parquet physical types used by byte-array columns.
-const (
-	typeByteArray         int32 = 6
-	typeFixedLenByteArray int32 = 7
-)
+// Parquet physical type used by rev_domain.
+const typeByteArray int32 = 6
 
 // Parquet repetition types.
 const (
@@ -33,13 +27,10 @@ const (
 	encRLEDictionary   int32 = 8
 )
 
-// Parquet compression codecs.
+// Parquet compression codecs used by miniopendata/tls-ct.
 const (
 	codecUncompressed int32 = 0
-	codecSnappy       int32 = 1
-	codecGzip         int32 = 2
 	codecZstd         int32 = 6
-	codecLZ4Raw       int32 = 7
 )
 
 // Parquet page types.
@@ -52,7 +43,6 @@ const (
 type schemaElement struct {
 	physType       int32
 	hasType        bool
-	typeLength     int32
 	repetitionType int32
 	hasRepetition  bool
 	name           string
@@ -60,12 +50,11 @@ type schemaElement struct {
 }
 
 type leafColumn struct {
-	index      int
-	path       string
-	physType   int32
-	typeLength int32
-	maxDef     int
-	maxRep     int
+	index    int
+	path     string
+	physType int32
+	maxDef   int
+	maxRep   int
 }
 
 type statistics struct {
@@ -411,8 +400,6 @@ func parseSchemaElement(r *thriftReader) (schemaElement, error) {
 		case fid == 1 && ft == 5:
 			se.physType, err = r.readZigZag32()
 			se.hasType = true
-		case fid == 2 && ft == 5:
-			se.typeLength, err = r.readZigZag32()
 		case fid == 3 && ft == 5:
 			se.repetitionType, err = r.readZigZag32()
 			se.hasRepetition = true
@@ -583,12 +570,11 @@ func buildSchemaLeaves(md *fileMetaData) {
 				leafIdx := len(md.leaves)
 				joined := strings.Join(curPath, ".")
 				md.leaves = append(md.leaves, leafColumn{
-					index:      leafIdx,
-					path:       joined,
-					physType:   se.physType,
-					typeLength: se.typeLength,
-					maxDef:     d,
-					maxRep:     rp,
+					index:    leafIdx,
+					path:     joined,
+					physType: se.physType,
+					maxDef:   d,
+					maxRep:   rp,
 				})
 				md.leafByPath[joined] = leafIdx
 			}
@@ -751,72 +737,9 @@ func decompressBytes(codec int32, src []byte, uncompLen int) ([]byte, error) {
 	case codecZstd:
 		dst := make([]byte, 0, max(uncompLen, len(src)))
 		return getZstdDecoder().DecodeAll(src, dst)
-	case codecSnappy:
-		return snappy.Decode(nil, src)
-	case codecGzip:
-		gr, err := gzip.NewReader(bytes.NewReader(src))
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = gr.Close() }()
-		return io.ReadAll(gr)
-	case codecLZ4Raw:
-		return decodeLZ4RawBlock(src, uncompLen)
 	default:
 		return nil, fmt.Errorf("unsupported parquet codec %d", codec)
 	}
-}
-
-func decodeLZ4RawBlock(src []byte, uncompLen int) ([]byte, error) {
-	dst := make([]byte, 0, max(uncompLen, len(src)*2))
-	i := 0
-	for i < len(src) {
-		token := src[i]
-		i++
-		litLen := int(token >> 4)
-		if litLen == 15 {
-			for i < len(src) {
-				b := src[i]
-				i++
-				litLen += int(b)
-				if b != 255 {
-					break
-				}
-			}
-		}
-		if i+litLen > len(src) {
-			return nil, fmt.Errorf("lz4_raw literal overrun")
-		}
-		dst = append(dst, src[i:i+litLen]...)
-		i += litLen
-		if i >= len(src) {
-			break
-		}
-		if i+2 > len(src) {
-			return nil, fmt.Errorf("lz4_raw offset EOF")
-		}
-		offset := int(src[i]) | (int(src[i+1]) << 8)
-		i += 2
-		if offset <= 0 || offset > len(dst) {
-			return nil, fmt.Errorf("lz4_raw invalid match offset %d", offset)
-		}
-		matchLen := int(token&0x0f) + 4
-		if matchLen == 19 {
-			for i < len(src) {
-				b := src[i]
-				i++
-				matchLen += int(b)
-				if b != 255 {
-					break
-				}
-			}
-		}
-		start := len(dst) - offset
-		for m := 0; m < matchLen; m++ {
-			dst = append(dst, dst[start+m])
-		}
-	}
-	return dst, nil
 }
 
 func decodeRLEBitPacked(buf []byte, bitWidth, count int) ([]uint32, error) {
@@ -908,28 +831,13 @@ func decodePlainByteArray(buf []byte, count int) ([][]byte, error) {
 	return out, nil
 }
 
-func decodePlainFixedBytes(buf []byte, count, fixedLen int) ([][]byte, error) {
-	if fixedLen < 0 || count*fixedLen > len(buf) {
-		return nil, fmt.Errorf("plain fixed_len_byte_array EOF")
-	}
-	out := make([][]byte, count)
-	pos := 0
-	for i := 0; i < count; i++ {
-		b := make([]byte, fixedLen)
-		copy(b, buf[pos:pos+fixedLen])
-		out[i] = b
-		pos += fixedLen
-	}
-	return out, nil
-}
-
-// decodeStringColumnChunk decodes a scalar BYTE_ARRAY/FIXED_LEN_BYTE_ARRAY
-// Parquet ColumnChunk into a per-row slice of strings (empty string for NULL).
+// decodeStringColumnChunk decodes a scalar BYTE_ARRAY Parquet ColumnChunk into
+// a per-row slice of strings (empty string for NULL).
 func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, numRows int) ([]string, error) {
 	if leaf.maxRep > 0 {
 		return nil, fmt.Errorf("col %s: repeated columns are not supported", leaf.path)
 	}
-	if leaf.physType != typeByteArray && leaf.physType != typeFixedLenByteArray {
+	if leaf.physType != typeByteArray {
 		return nil, fmt.Errorf("col %s: expected byte array physical type, got %d", leaf.path, leaf.physType)
 	}
 
@@ -957,12 +865,7 @@ func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, nu
 			if err != nil {
 				return nil, fmt.Errorf("col %s dict decompress: %w", leaf.path, err)
 			}
-			dn := int(ph.dictNumValues)
-			if leaf.physType == typeByteArray {
-				dictBytes, err = decodePlainByteArray(uncomp, dn)
-			} else {
-				dictBytes, err = decodePlainFixedBytes(uncomp, dn, int(leaf.typeLength))
-			}
+			dictBytes, err = decodePlainByteArray(uncomp, int(ph.dictNumValues))
 			if err != nil {
 				return nil, fmt.Errorf("col %s dict decode: %w", leaf.path, err)
 			}
@@ -1058,11 +961,7 @@ func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, nu
 					pageBytes[i] = dictBytes[ix]
 				}
 			case encPlain:
-				if leaf.physType == typeByteArray {
-					pageBytes, err = decodePlainByteArray(valBuf, nonNullCount)
-				} else {
-					pageBytes, err = decodePlainFixedBytes(valBuf, nonNullCount, int(leaf.typeLength))
-				}
+				pageBytes, err = decodePlainByteArray(valBuf, nonNullCount)
 				if err != nil {
 					return nil, fmt.Errorf("col %s plain decode: %w", leaf.path, err)
 				}

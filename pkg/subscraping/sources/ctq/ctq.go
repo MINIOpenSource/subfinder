@@ -91,20 +91,14 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 		}
 
 		revCol, hasRev := meta.leafByPath["rev_domain"]
-		domCol, hasDom := meta.leafByPath["domain"]
-		if !hasRev && !hasDom {
+		if !hasRev {
 			results <- subscraping.Result{
 				Source: s.Name(),
 				Type:   subscraping.Error,
-				Error:  fmt.Errorf("parquet shard %s lacks rev_domain/domain columns", ri.shardPath),
+				Error:  fmt.Errorf("parquet shard %s lacks rev_domain column", ri.shardPath),
 			}
 			stats.Errors++
 			return
-		}
-
-		filterIdx := revCol
-		if !hasRev {
-			filterIdx = domCol
 		}
 
 		loB := []byte(ri.revDomain)
@@ -116,11 +110,11 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			if ctx.Err() != nil {
 				return
 			}
-			if filterIdx >= len(rg.columns) {
+			if revCol >= len(rg.columns) {
 				continue
 			}
-			cc := rg.columns[filterIdx]
-			if hasRev && !zoneMapOverlapsRange(cc.stats, loB, hiB) {
+			cc := rg.columns[revCol]
+			if !zoneMapOverlapsRange(cc.stats, loB, hiB) {
 				continue
 			}
 
@@ -135,30 +129,18 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 				return
 			}
 
-			vals, err := decodeStringColumnChunk(meta.leaves[filterIdx], cc, raw, int(rg.numRows))
+			vals, err := decodeStringColumnChunk(meta.leaves[revCol], cc, raw, int(rg.numRows))
 			if err != nil {
 				results <- subscraping.Result{Source: s.Name(), Type: subscraping.Error, Error: err}
 				stats.Errors++
 				return
 			}
 
-			for _, v := range vals {
-				if v == "" {
+			for _, rv := range vals {
+				if rv == "" || (rv != ri.revDomain && (rv < ri.revPrefixLo || rv >= ri.revPrefixHi)) {
 					continue
 				}
-				var dom string
-				if hasRev {
-					if v != ri.revDomain && (v < ri.revPrefixLo || v >= ri.revPrefixHi) {
-						continue
-					}
-					dom = reverseCodepoints(v)
-				} else {
-					if v != ri.cleanDomain && !strings.HasSuffix(v, "."+ri.cleanDomain) {
-						continue
-					}
-					dom = v
-				}
-				dom = strings.TrimPrefix(dom, "*.")
+				dom := strings.TrimPrefix(reverseCodepoints(rv), "*.")
 				if dom == "" {
 					continue
 				}
