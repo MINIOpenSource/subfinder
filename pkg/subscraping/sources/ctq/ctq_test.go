@@ -556,3 +556,105 @@ func TestSource_HTTPError(t *testing.T) {
 	assert.Equal(t, 1, source.Statistics().Errors)
 	assert.Equal(t, 0, source.Statistics().Results)
 }
+
+func TestDecodeRLEBitPacked(t *testing.T) {
+	// RLE run: header=(4<<1)|0 = 8, value=0x03 (1 byte for bitWidth=2)
+	got, err := decodeRLEBitPacked([]byte{8, 3}, 2, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{3, 3, 3, 3}, got)
+
+	// Bit-packed run: 1 group of 8 2-bit values [0,1,2,3,3,2,1,0]
+	// header=(1<<1)|1 = 3; byte0 = 0|(1<<2)|(2<<4)|(3<<6) = 0xe4; byte1 = 3|(2<<2)|(1<<4)|(0<<6) = 0x1b
+	got, err = decodeRLEBitPacked([]byte{3, 0xe4, 0x1b}, 2, 8)
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{0, 1, 2, 3, 3, 2, 1, 0}, got)
+
+	// Hybrid: RLE(2x value 1) + Bit-Packed(8 values, truncated to count=5)
+	got, err = decodeRLEBitPacked([]byte{4, 1, 3, 0xe4, 0x1b}, 2, 5)
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{1, 1, 0, 1, 2}, got)
+
+	// Zero bitWidth returns zero slice without reading input
+	got, err = decodeRLEBitPacked(nil, 0, 3)
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{0, 0, 0}, got)
+
+	// Truncated RLE value returns error
+	_, err = decodeRLEBitPacked([]byte{4}, 2, 2)
+	assert.Error(t, err)
+}
+
+func TestDecodeDictionaryColumnChunk(t *testing.T) {
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer func() { _ = enc.Close() }()
+
+	// Dictionary page with 2 entries: "moc.elpmaxe.a", "moc.elpmaxe.b"
+	var dictPlain bytes.Buffer
+	for _, s := range []string{"moc.elpmaxe.a", "moc.elpmaxe.b"} {
+		var lb [4]byte
+		binary.LittleEndian.PutUint32(lb[:], uint32(len(s)))
+		dictPlain.Write(lb[:])
+		dictPlain.WriteString(s)
+	}
+	dictComp := enc.EncodeAll(dictPlain.Bytes(), nil)
+
+	var dph thriftWriter
+	var l int16
+	l = dph.writeFieldHeader(l, 1, 5)
+	dph.writeZigZag32(pageDictionary)
+	l = dph.writeFieldHeader(l, 2, 5)
+	dph.writeZigZag32(int32(dictPlain.Len()))
+	l = dph.writeFieldHeader(l, 3, 5)
+	dph.writeZigZag32(int32(len(dictComp)))
+	_ = dph.writeFieldHeader(l, 7, 12)
+	{
+		var l2 int16
+		_ = dph.writeFieldHeader(l2, 1, 5)
+		dph.writeZigZag32(2)
+		dph.writeStop()
+	}
+	dph.writeStop()
+
+	// Data page (OPTIONAL maxDef=1): 3 rows -> [present(idx 1), NULL, present(idx 0)]
+	// defLevels (bitWidth=1): bit-packed 1 group = [1,0,1,0,0,0,0,0] -> header=3, byte=0b00000101=0x05
+	// dict indices (bitWidth=1): byte0=bitWidth(1), bit-packed 1 group = [1,0,...] -> header=3, byte=0x01
+	var dataUncomp bytes.Buffer
+	var dlLen [4]byte
+	binary.LittleEndian.PutUint32(dlLen[:], 2)
+	dataUncomp.Write(dlLen[:])
+	dataUncomp.Write([]byte{3, 0x05})
+	dataUncomp.Write([]byte{1, 3, 0x01})
+	dataComp := enc.EncodeAll(dataUncomp.Bytes(), nil)
+
+	var ph thriftWriter
+	l = 0
+	l = ph.writeFieldHeader(l, 1, 5)
+	ph.writeZigZag32(pageData)
+	l = ph.writeFieldHeader(l, 2, 5)
+	ph.writeZigZag32(int32(dataUncomp.Len()))
+	l = ph.writeFieldHeader(l, 3, 5)
+	ph.writeZigZag32(int32(len(dataComp)))
+	_ = ph.writeFieldHeader(l, 5, 12)
+	{
+		var l2 int16
+		l2 = ph.writeFieldHeader(l2, 1, 5)
+		ph.writeZigZag32(3)
+		_ = ph.writeFieldHeader(l2, 2, 5)
+		ph.writeZigZag32(encRLEDict)
+		ph.writeStop()
+	}
+	ph.writeStop()
+
+	var chunk bytes.Buffer
+	chunk.Write(dph.buf.Bytes())
+	chunk.Write(dictComp)
+	chunk.Write(ph.buf.Bytes())
+	chunk.Write(dataComp)
+
+	leaf := leafColumn{path: "rev_domain", physType: typeByteArray, maxDef: 1}
+	cc := columnChunkMeta{codec: codecZstd, numValues: 3}
+	vals, err := decodeStringColumnChunk(leaf, cc, chunk.Bytes(), 3)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"moc.elpmaxe.b", "", "moc.elpmaxe.a"}, vals)
+}

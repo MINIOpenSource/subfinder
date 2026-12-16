@@ -101,74 +101,99 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			return
 		}
 
-		loB := []byte(ri.revDomain)
-		hiB := []byte(ri.revPrefixHi)
 		seen := make(map[string]struct{})
-		maxResults := session.MaxResults
-
 		for _, rg := range meta.rowGroups {
-			if ctx.Err() != nil {
-				return
-			}
-			if revCol >= len(rg.columns) {
-				continue
-			}
-			cc := rg.columns[revCol]
-			if !zoneMapOverlapsRange(cc.stats, loB, hiB) {
-				continue
-			}
-
-			offset, length := cc.chunkRange()
-			if length <= 0 {
-				continue
-			}
-			raw, err := rc.readRange(ctx, ri.shardPath, offset, length, &stats)
+			done, err := s.scanRowGroup(ctx, rc, ri, meta.leaves[revCol], revCol, rg, seen, session, results, &stats)
 			if err != nil {
 				results <- subscraping.Result{Source: s.Name(), Type: subscraping.Error, Error: err}
 				stats.Errors++
 				return
 			}
-
-			vals, err := decodeStringColumnChunk(meta.leaves[revCol], cc, raw, int(rg.numRows))
-			if err != nil {
-				results <- subscraping.Result{Source: s.Name(), Type: subscraping.Error, Error: err}
-				stats.Errors++
+			if done {
 				return
-			}
-
-			for _, rv := range vals {
-				if rv == "" || (rv != ri.revDomain && (rv < ri.revPrefixLo || rv >= ri.revPrefixHi)) {
-					continue
-				}
-				dom := strings.TrimPrefix(reverseCodepoints(rv), "*.")
-				if dom == "" {
-					continue
-				}
-
-				for _, extracted := range session.Extractor.Extract(dom) {
-					if extracted == "" {
-						continue
-					}
-					if _, dup := seen[extracted]; dup {
-						continue
-					}
-					seen[extracted] = struct{}{}
-
-					select {
-					case <-ctx.Done():
-						return
-					case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: extracted}:
-						stats.Results++
-					}
-					if maxResults > 0 && stats.Results >= maxResults {
-						return
-					}
-				}
 			}
 		}
 	}()
 
 	return results
+}
+
+func (s *Source) scanRowGroup(
+	ctx context.Context,
+	rc *rangeClient,
+	ri routeInfo,
+	leaf leafColumn,
+	revCol int,
+	rg rowGroupMeta,
+	seen map[string]struct{},
+	session *subscraping.Session,
+	results chan<- subscraping.Result,
+	stats *subscraping.Statistics,
+) (bool, error) {
+	if ctx.Err() != nil {
+		return true, nil
+	}
+	if revCol >= len(rg.columns) {
+		return false, nil
+	}
+	cc := rg.columns[revCol]
+	if !zoneMapOverlapsRange(cc.stats, []byte(ri.revDomain), []byte(ri.revPrefixHi)) {
+		return false, nil
+	}
+	offset, length := cc.chunkRange()
+	if length <= 0 {
+		return false, nil
+	}
+	raw, err := rc.readRange(ctx, ri.shardPath, offset, length, stats)
+	if err != nil {
+		return true, err
+	}
+	vals, err := decodeStringColumnChunk(leaf, cc, raw, int(rg.numRows))
+	if err != nil {
+		return true, err
+	}
+	return s.emitMatchingSubdomains(ctx, ri, vals, seen, session, results, stats), nil
+}
+
+func (s *Source) emitMatchingSubdomains(
+	ctx context.Context,
+	ri routeInfo,
+	vals []string,
+	seen map[string]struct{},
+	session *subscraping.Session,
+	results chan<- subscraping.Result,
+	stats *subscraping.Statistics,
+) bool {
+	maxResults := session.MaxResults
+	for _, rv := range vals {
+		if rv == "" || (rv != ri.revDomain && (rv < ri.revPrefixLo || rv >= ri.revPrefixHi)) {
+			continue
+		}
+		dom := strings.TrimPrefix(reverseCodepoints(rv), "*.")
+		if dom == "" {
+			continue
+		}
+		for _, extracted := range session.Extractor.Extract(dom) {
+			if extracted == "" {
+				continue
+			}
+			if _, dup := seen[extracted]; dup {
+				continue
+			}
+			seen[extracted] = struct{}{}
+
+			select {
+			case <-ctx.Done():
+				return true
+			case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: extracted}:
+				stats.Results++
+			}
+			if maxResults > 0 && stats.Results >= maxResults {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Name returns the name of the source.
@@ -391,17 +416,34 @@ func (rc *rangeClient) doRangeRequest(ctx context.Context, relPath, rangeHeader 
 	return nil, fmt.Errorf("failed range request for %s after redirect refresh", relPath)
 }
 
-func (rc *rangeClient) getFooter(ctx context.Context, relPath string, stats *subscraping.Statistics) (*fileMetaData, error) {
-	key := rc.cacheKey(relPath)
-	if rc.useCache {
-		rc.source.cacheMu.RLock()
-		cf, ok := rc.source.footers[key]
-		rc.source.cacheMu.RUnlock()
-		if ok && cf.meta != nil {
-			return cf.meta, nil
+func (rc *rangeClient) loadCachedFooter(key string) *fileMetaData {
+	if !rc.useCache {
+		return nil
+	}
+	rc.source.cacheMu.RLock()
+	defer rc.source.cacheMu.RUnlock()
+	return rc.source.footers[key].meta
+}
+
+func (rc *rangeClient) storeCachedFooter(key string, meta *fileMetaData) {
+	if !rc.useCache {
+		return
+	}
+	rc.source.cacheMu.Lock()
+	defer rc.source.cacheMu.Unlock()
+	if rc.source.footers == nil {
+		rc.source.footers = make(map[string]cachedFooter)
+	}
+	if len(rc.source.footers) >= maxRAMFooters {
+		for k := range rc.source.footers {
+			delete(rc.source.footers, k)
+			break
 		}
 	}
+	rc.source.footers[key] = cachedFooter{meta: meta}
+}
 
+func (rc *rangeClient) fetchFooterBytes(ctx context.Context, relPath string, stats *subscraping.Statistics) ([]byte, error) {
 	resp, err := rc.doRangeRequest(ctx, relPath, fmt.Sprintf("bytes=-%d", footerPrefetchWindow), stats)
 	if err != nil {
 		return nil, err
@@ -427,50 +469,39 @@ func (rc *rangeClient) getFooter(ctx context.Context, relPath string, stats *sub
 	if totalSz <= 0 && resp.StatusCode == http.StatusOK {
 		totalSz = int64(len(body))
 	}
-	if totalSz <= 0 {
-		return nil, fmt.Errorf("missing Content-Range total size on %s", relPath)
+	if totalSz <= 0 || int64(flen)+12 > totalSz {
+		return nil, fmt.Errorf("invalid footer length %d for total size %d on %s", flen, totalSz, relPath)
 	}
-	if int64(flen)+12 > totalSz {
-		return nil, fmt.Errorf("corrupt footer length %d for file size %d on %s", flen, totalSz, relPath)
-	}
-
-	var footerBytes []byte
 	if flen+8 <= len(body) {
-		start := len(body) - 8 - flen
-		footerBytes = body[start : len(body)-8]
-	} else {
-		haveFooterBytes := len(body) - 8
-		needPrefixLen := flen - haveFooterBytes
-		footerStartOff := totalSz - 8 - int64(flen)
-		prefix, perr := rc.readRange(ctx, relPath, footerStartOff, int64(needPrefixLen), stats)
-		if perr != nil {
-			return nil, perr
-		}
-		footerBytes = make([]byte, flen)
-		copy(footerBytes[:needPrefixLen], prefix)
-		copy(footerBytes[needPrefixLen:], body[:haveFooterBytes])
+		return body[len(body)-8-flen : len(body)-8], nil
 	}
 
+	haveBytes := len(body) - 8
+	needPrefix := flen - haveBytes
+	prefix, err := rc.readRange(ctx, relPath, totalSz-8-int64(flen), int64(needPrefix), stats)
+	if err != nil {
+		return nil, err
+	}
+	footerBytes := make([]byte, flen)
+	copy(footerBytes[:needPrefix], prefix)
+	copy(footerBytes[needPrefix:], body[:haveBytes])
+	return footerBytes, nil
+}
+
+func (rc *rangeClient) getFooter(ctx context.Context, relPath string, stats *subscraping.Statistics) (*fileMetaData, error) {
+	key := rc.cacheKey(relPath)
+	if meta := rc.loadCachedFooter(key); meta != nil {
+		return meta, nil
+	}
+	footerBytes, err := rc.fetchFooterBytes(ctx, relPath, stats)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := parseFileMetaData(footerBytes)
 	if err != nil {
 		return nil, fmt.Errorf("parse parquet footer %s: %w", relPath, err)
 	}
-
-	if rc.useCache {
-		rc.source.cacheMu.Lock()
-		if rc.source.footers == nil {
-			rc.source.footers = make(map[string]cachedFooter)
-		}
-		if len(rc.source.footers) >= maxRAMFooters {
-			for k := range rc.source.footers {
-				delete(rc.source.footers, k)
-				break
-			}
-		}
-		rc.source.footers[key] = cachedFooter{meta: meta}
-		rc.source.cacheMu.Unlock()
-	}
-
+	rc.storeCachedFooter(key, meta)
 	return meta, nil
 }
 

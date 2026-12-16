@@ -566,58 +566,78 @@ func decompressBytes(codec int32, src []byte, uncompLen int) ([]byte, error) {
 	}
 }
 
+func readULEB128(buf []byte, pos int) (uint64, int, error) {
+	var hdr uint64
+	for shift := uint(0); shift < 64; shift += 7 {
+		if pos >= len(buf) {
+			return 0, pos, fmt.Errorf("RLE header EOF")
+		}
+		b := buf[pos]
+		pos++
+		hdr |= uint64(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return hdr, pos, nil
+		}
+	}
+	return 0, pos, fmt.Errorf("RLE header overflow")
+}
+
+func decodeRLERun(buf []byte, pos, byteWidth, runLen int, out []uint32, produced int) (int, int, error) {
+	if pos+byteWidth > len(buf) {
+		return pos, produced, fmt.Errorf("RLE value EOF")
+	}
+	var val uint32
+	for b := range byteWidth {
+		val |= uint32(buf[pos+b]) << uint(8*b)
+	}
+	pos += byteWidth
+	for end := min(produced+runLen, len(out)); produced < end; produced++ {
+		out[produced] = val
+	}
+	return pos, produced, nil
+}
+
+func decodeBitPackedRun(buf []byte, pos, bitWidth, numGroups int, mask uint64, out []uint32, produced int) (int, int) {
+	availBytes := min(numGroups*bitWidth, len(buf)-pos)
+	packSlice := buf[pos : pos+availBytes]
+	pos += availBytes
+
+	toRead := min(numGroups*8, len(out)-produced)
+	for v, bitPos := 0, 0; v < toRead; v, bitPos = v+1, bitPos+bitWidth {
+		byteIdx, bitOff := bitPos>>3, uint(bitPos&7)
+		var acc uint64
+		for k := 0; k < 8 && byteIdx+k < len(packSlice); k++ {
+			acc |= uint64(packSlice[byteIdx+k]) << uint(8*k)
+		}
+		out[produced] = uint32((acc >> bitOff) & mask)
+		produced++
+	}
+	return pos, produced
+}
+
 func decodeRLEBitPacked(buf []byte, bitWidth, count int) ([]uint32, error) {
 	out := make([]uint32, count)
 	if count == 0 || bitWidth == 0 {
 		return out, nil
 	}
-	pos, produced := 0, 0
 	byteWidth := (bitWidth + 7) / 8
 	mask := uint64((1 << uint(bitWidth)) - 1)
 	if bitWidth == 32 {
 		mask = 0xFFFFFFFF
 	}
 
-	for produced < count && pos < len(buf) {
-		var hdr uint64
-		for shift := uint(0); ; shift += 7 {
-			if pos >= len(buf) {
-				return out, fmt.Errorf("RLE header EOF")
-			}
-			b := buf[pos]
-			pos++
-			hdr |= uint64(b&0x7f) << shift
-			if b&0x80 == 0 {
-				break
-			}
+	for pos, produced := 0, 0; produced < count && pos < len(buf); {
+		hdr, nextPos, err := readULEB128(buf, pos)
+		if err != nil {
+			return out, err
 		}
 		if hdr&1 == 0 {
-			runLen := int(hdr >> 1)
-			if pos+byteWidth > len(buf) {
-				return out, fmt.Errorf("RLE value EOF")
-			}
-			var val uint32
-			for b := range byteWidth {
-				val |= uint32(buf[pos+b]) << uint(8*b)
-			}
-			pos += byteWidth
-			for end := min(produced+runLen, count); produced < end; produced++ {
-				out[produced] = val
+			pos, produced, err = decodeRLERun(buf, nextPos, byteWidth, int(hdr>>1), out, produced)
+			if err != nil {
+				return out, err
 			}
 		} else {
-			numGroups := int(hdr >> 1)
-			availBytes := min(numGroups*bitWidth, len(buf)-pos)
-			packSlice := buf[pos : pos+availBytes]
-			pos += availBytes
-			for v, bitPos := 0, 0; v < min(numGroups*8, count-produced); v, bitPos = v+1, bitPos+bitWidth {
-				byteIdx, bitOff := bitPos>>3, uint(bitPos&7)
-				var acc uint64
-				for k := 0; k < 8 && byteIdx+k < len(packSlice); k++ {
-					acc |= uint64(packSlice[byteIdx+k]) << uint(8*k)
-				}
-				out[produced] = uint32((acc >> bitOff) & mask)
-				produced++
-			}
+			pos, produced = decodeBitPackedRun(buf, nextPos, bitWidth, int(hdr>>1), mask, out, produced)
 		}
 	}
 	return out, nil
@@ -641,6 +661,49 @@ func decodePlainByteArray(buf []byte, count int) ([][]byte, error) {
 	return out, nil
 }
 
+func decodeDictionaryPage(codec int32, ph pageHeader, payload []byte) ([][]byte, error) {
+	uncomp, err := decompressBytes(codec, payload, int(ph.uncompSize))
+	if err != nil {
+		return nil, fmt.Errorf("dict decompress: %w", err)
+	}
+	dictBytes, err := decodePlainByteArray(uncomp, int(ph.dictNumValues))
+	if err != nil {
+		return nil, fmt.Errorf("dict decode: %w", err)
+	}
+	return dictBytes, nil
+}
+
+func decodeDataPageStrings(leaf leafColumn, codec int32, ph pageHeader, payload []byte, dictBytes [][]byte, out []string) ([]string, error) {
+	nVals := int(ph.numValues)
+	defLevels, valBuf, err := decodeDataPageLevels(leaf, codec, ph, payload, nVals)
+	if err != nil {
+		return nil, err
+	}
+	nonNullCount := nVals
+	if leaf.maxDef > 0 {
+		nonNullCount = 0
+		for _, dl := range defLevels {
+			if dl == uint32(leaf.maxDef) {
+				nonNullCount++
+			}
+		}
+	}
+	pageBytes, err := decodePageByteArrays(ph.encoding, valBuf, dictBytes, nonNullCount)
+	if err != nil {
+		return nil, err
+	}
+	valIdx := 0
+	for i := range nVals {
+		if leaf.maxDef == 0 || defLevels[i] == uint32(leaf.maxDef) {
+			out = append(out, string(pageBytes[valIdx]))
+			valIdx++
+		} else {
+			out = append(out, "")
+		}
+	}
+	return out, nil
+}
+
 // decodeStringColumnChunk decodes a scalar BYTE_ARRAY Parquet ColumnChunk into
 // a per-row slice of strings (empty string for NULL).
 func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, numRows int) ([]string, error) {
@@ -650,9 +713,8 @@ func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, nu
 
 	out := make([]string, 0, numRows)
 	var dictBytes [][]byte
-	pos := 0
 
-	for totalValsSeen := int64(0); pos < len(raw) && totalValsSeen < cc.numValues; {
+	for pos, totalValsSeen := 0, int64(0); pos < len(raw) && totalValsSeen < cc.numValues; {
 		ph, hdrLen, err := parsePageHeader(raw, pos)
 		if err != nil {
 			return nil, fmt.Errorf("col %s page header at %d: %w", leaf.path, pos, err)
@@ -662,55 +724,18 @@ func decodeStringColumnChunk(leaf leafColumn, cc columnChunkMeta, raw []byte, nu
 		if compLen < 0 || pos+compLen > len(raw) {
 			return nil, fmt.Errorf("col %s page payload %d exceeds chunk len %d", leaf.path, compLen, len(raw))
 		}
-		pagePayload := raw[pos : pos+compLen]
+		payload := raw[pos : pos+compLen]
 		pos += compLen
 
-		if ph.pageType == pageDictionary {
-			uncomp, err := decompressBytes(cc.codec, pagePayload, int(ph.uncompSize))
-			if err != nil {
-				return nil, fmt.Errorf("col %s dict decompress: %w", leaf.path, err)
-			}
-			dictBytes, err = decodePlainByteArray(uncomp, int(ph.dictNumValues))
-			if err != nil {
-				return nil, fmt.Errorf("col %s dict decode: %w", leaf.path, err)
-			}
-			continue
+		switch ph.pageType {
+		case pageDictionary:
+			dictBytes, err = decodeDictionaryPage(cc.codec, ph, payload)
+		case pageData, pageDataV2:
+			totalValsSeen += int64(ph.numValues)
+			out, err = decodeDataPageStrings(leaf, cc.codec, ph, payload, dictBytes, out)
 		}
-		if ph.pageType != pageData && ph.pageType != pageDataV2 {
-			continue
-		}
-
-		nVals := int(ph.numValues)
-		totalValsSeen += int64(nVals)
-
-		defLevels, valBuf, err := decodeDataPageLevels(leaf, cc.codec, ph, pagePayload, nVals)
 		if err != nil {
 			return nil, fmt.Errorf("col %s: %w", leaf.path, err)
-		}
-
-		nonNullCount := nVals
-		if leaf.maxDef > 0 {
-			nonNullCount = 0
-			for _, dl := range defLevels {
-				if dl == uint32(leaf.maxDef) {
-					nonNullCount++
-				}
-			}
-		}
-
-		pageBytes, err := decodePageByteArrays(ph.encoding, valBuf, dictBytes, nonNullCount)
-		if err != nil {
-			return nil, fmt.Errorf("col %s: %w", leaf.path, err)
-		}
-
-		valIdx := 0
-		for i := range nVals {
-			if leaf.maxDef == 0 || defLevels[i] == uint32(leaf.maxDef) {
-				out = append(out, string(pageBytes[valIdx]))
-				valIdx++
-			} else {
-				out = append(out, "")
-			}
 		}
 	}
 	return out, nil
